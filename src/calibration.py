@@ -32,8 +32,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -69,8 +70,12 @@ THRESHOLDS: dict[str, dict[str, Optional[float]]] = {
     "advisory": {"gate_agreement_min": 0.75, "false_pass_max": None},
 }
 
-REPORT_VERSION = "1.0"  # mirrors calibration-report.yaml calibration_report_version
-CALIBRATION_LOCK_VERSION = "1.0"  # mirrors calibration-lock.yaml calibration_lock_version
+REPORT_VERSION = "1.1"  # mirrors calibration-report.yaml calibration_report_version
+CALIBRATION_LOCK_VERSION = "1.1"  # mirrors calibration-lock.yaml calibration_lock_version
+# FR-025 (Todd, 2026-11-29). Mirrors calibration-lock.yaml ``ttl_days``. The
+# 2026-08 variance work saw judge drift across a 14-day gap under a pinned
+# model id, which no hash can see; a lock must expire inside that window.
+LOCK_TTL_DAYS = 7
 
 _GOLD_CASE_REQUIRED_FIELDS = frozenset(
     {
@@ -202,6 +207,9 @@ class CalibrationReport:
     kappa: float
     verdict: str
     gates: dict[str, dict[str, int]]
+    # FR-025: kit-relative path -> sha256 of every file the verdict depends
+    # on. Copied into the lock entry.
+    inputs: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -209,17 +217,60 @@ class LockCheckResult:
     """Outcome of :func:`check_lock` — the deterministic staleness verdict.
 
     ``reason`` is one of: ``fresh``, ``missing_lock``, ``bad_lock``,
-    ``unknown_validator``, ``prompt_changed``, ``model_changed``.
+    ``unknown_validator``, ``prompt_changed``, ``model_changed``,
+    ``outdated_entry`` (a v1.0 entry without inputs or expiry),
+    ``input_changed`` (``detail`` names the path) or ``expired``.
     """
 
     fresh: bool
     reason: str
     validator: str
     entry: Optional[dict] = None
+    detail: Optional[str] = None
 
 
 def _utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_utc(value: str) -> datetime:
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def _content_sha256(path: Path) -> str:
+    """sha256 of UTF-8 text with CRLF/CR normalized to LF (the G-19 rule).
+
+    The kit-ci checker in aieos-governance-foundation hashes the same way, so
+    a Windows autocrlf checkout and a Linux one agree.
+    """
+    text = path.read_bytes().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def hash_inputs(kit_root: Path, files: Iterable[Path]) -> dict[str, str]:
+    """Fingerprint the files a calibration verdict depends on (FR-025).
+
+    Keys are paths relative to ``kit_root`` (the lock's directory) with
+    forward slashes, so every checker resolves them the same way. Refuses a
+    missing file or one outside the kit: a lock that cannot be re-checked
+    from the kit checkout protects nothing.
+    """
+    root = Path(kit_root).resolve()
+    inputs: dict[str, str] = {}
+    for file in files:
+        path = Path(file).resolve()
+        if not path.is_file():
+            raise CalibrationError("input_missing", f"Calibration input not found: {path}")
+        try:
+            rel = path.relative_to(root)
+        except ValueError:
+            raise CalibrationError(
+                "input_outside_kit",
+                f"Calibration input {path} is outside the kit root {root} "
+                f"(the calibration.lock directory); checkers could not re-hash it.",
+            ) from None
+        inputs[rel.as_posix()] = _content_sha256(path)
+    return dict(sorted(inputs.items()))
 
 
 # ---------------------------------------------------------------------------
@@ -643,6 +694,7 @@ def score(
     role: str,
     *,
     run_date: Optional[str] = None,
+    inputs: Optional[dict[str, str]] = None,
 ) -> CalibrationReport:
     """Score raw calibration runs into a :class:`CalibrationReport`.
 
@@ -712,6 +764,7 @@ def score(
         kappa=_cohens_kappa(gold_labels, judge_labels),
         verdict=_verdict(role, gate_agreement, false_pass_count, stability_flips),
         gates=gates_matrix,
+        inputs=dict(inputs or {}),
     )
 
 
@@ -808,6 +861,13 @@ def write_lock(report: CalibrationReport, lock_path: Path, *, report_ref: str) -
             f"Calibration verdict for {report.validator} is "
             f"{report.verdict}; a failing calibration writes no lock",
         )
+    if not report.inputs:
+        raise CalibrationError(
+            "no_inputs",
+            f"Calibration report for {report.validator} lists no inputs; a lock "
+            f"that fingerprints nothing cannot go stale on a spec or gold-set "
+            f"change (FR-025), so none is written",
+        )
 
     lock_path = Path(lock_path)
     validators: dict[str, dict] = {}
@@ -827,6 +887,10 @@ def write_lock(report: CalibrationReport, lock_path: Path, *, report_ref: str) -
         "gate_agreement": report.gate_agreement,
         "false_pass_count": report.false_pass_count,
         "calibrated_at": report.run_date,
+        "expires_at": (
+            _parse_utc(report.run_date) + timedelta(days=LOCK_TTL_DAYS)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "inputs": dict(report.inputs),
         "report_ref": report_ref,
     }
 
@@ -849,13 +913,18 @@ def check_lock(
     lock_path: Path,
     *,
     validator: str,
+    now: Optional[datetime] = None,
 ) -> LockCheckResult:
     """Pure staleness check of a validator's calibration lock entry.
 
-    String/hash comparison only — zero LLM calls, zero network
+    String/hash/time comparison only — zero LLM calls, zero network
     (hash_compare_only). This exact function is what kit-ci (slice 3) and
     the dark-factory conductor precondition (slice 4) call. A missing lock
     is stale by definition (committed_artifact).
+
+    FR-025: each ``inputs`` path is re-hashed relative to the lock's
+    directory, and the entry expires at ``expires_at``. ``now`` defaults to
+    the current UTC time; tests inject it.
     """
     lock_path = Path(lock_path)
     if not lock_path.is_file():
@@ -880,5 +949,33 @@ def check_lock(
     if str(entry.get("model", "")) != model:
         return LockCheckResult(
             fresh=False, reason="model_changed", validator=validator, entry=entry
+        )
+
+    inputs = entry.get("inputs")
+    expires_at = entry.get("expires_at")
+    if not isinstance(inputs, dict) or not inputs or not isinstance(expires_at, str):
+        return LockCheckResult(
+            fresh=False, reason="outdated_entry", validator=validator, entry=entry
+        )
+    kit_root = lock_path.parent
+    for rel, pinned in sorted(inputs.items()):
+        path = kit_root / rel
+        if not path.is_file() or _content_sha256(path) != str(pinned):
+            return LockCheckResult(
+                fresh=False,
+                reason="input_changed",
+                validator=validator,
+                entry=entry,
+                detail=rel,
+            )
+    try:
+        expiry = _parse_utc(expires_at)
+    except ValueError:
+        return LockCheckResult(
+            fresh=False, reason="outdated_entry", validator=validator, entry=entry
+        )
+    if (now or datetime.now(timezone.utc)) >= expiry:
+        return LockCheckResult(
+            fresh=False, reason="expired", validator=validator, entry=entry
         )
     return LockCheckResult(fresh=True, reason="fresh", validator=validator, entry=entry)

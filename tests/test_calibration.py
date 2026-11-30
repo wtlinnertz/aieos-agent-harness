@@ -41,11 +41,13 @@ from src.calibration import (
     FLOOR_MIN_FAIL_CASES,
     FLOOR_MIN_PASS_CASES,
     FLOOR_MIN_SPEC_EXEMPTION_CASES,
+    LOCK_TTL_DAYS,
     REPORT_VERSION,
     RUNS_PER_CASE,
     THRESHOLDS,
     CalibrationError,
     check_lock,
+    hash_inputs,
     load_gold_set,
     run_calibration,
     score,
@@ -1021,6 +1023,7 @@ class TestReportShape:
             "kappa",
             "verdict",
             "gates",
+            "inputs",
         }
         assert payload["report_version"] == REPORT_VERSION
         assert payload["runs_per_case"] == RUNS_PER_CASE
@@ -1065,7 +1068,14 @@ def _pass_report(tmp_path, subdir="gold"):
     gold = tmp_path / subdir
     build_gold_set(gold)
     cases = load_gold_set(gold)
-    return _calibrate(cases, ScriptedJudgeAdapter(perfect_script(cases)))
+    runs = run_calibration(
+        cases, ScriptedJudgeAdapter(perfect_script(cases)), validator_prompt=VALIDATOR_PROMPT
+    )
+    # FR-025: a lock needs inputs; fingerprint the gold case files, relative
+    # to tmp_path, where these tests put calibration.lock.
+    return score(
+        runs, "freeze-gate", inputs=hash_inputs(tmp_path, sorted(gold.rglob("*.yaml")))
+    )
 
 
 class TestWriteReport:
@@ -1099,6 +1109,8 @@ class TestWriteLock:
             "gate_agreement",
             "false_pass_count",
             "calibrated_at",
+            "expires_at",
+            "inputs",
             "report_ref",
         }
         assert entry["prompt_sha256"] == VALIDATOR_SHA
@@ -1305,6 +1317,9 @@ class TestSchemaSync:
         data = self._load("calibration-lock.yaml")
         assert data["calibration_lock_version"] == CALIBRATION_LOCK_VERSION
 
+    def test_lock_ttl_mirrors_calibration_lock_schema(self):
+        assert self._load("calibration-lock.yaml")["ttl_days"] == LOCK_TTL_DAYS
+
 
 # ---------------------------------------------------------------------------
 # CLI: harness calibrate
@@ -1424,19 +1439,92 @@ class TestCalibrateCli:
         assert entry["model"] == "scripted-judge-v1"
         assert entry["report_ref"] == str(reports[0])
 
-    def _write_lock_file(self, tmp_path, sha, model="m1"):
+    def test_calibrate_lock_inputs_list_spec_gold_and_upstream_not_sad_template(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        import src.cli as cli_mod
+
+        gold = tmp_path / "gold"
+        build_gold_set(gold)
+        build_upstream(gold / "upstream")
+        template = tmp_path / "sad-template.md"
+        template.write_text("# Template\n", encoding="utf-8")
+        judge = ScriptedJudgeAdapter(default_gates={"g1": "PASS"}, script={
+            "fail-000": [{"g1": "FAIL"}] * 3,
+        })
+        monkeypatch.setattr(cli_mod, "_build_adapters", lambda config: {"scripted": judge})
         lock = tmp_path / "calibration.lock"
+
+        rc = main(
+            [
+                "--config", "nope.yaml", "calibrate",
+                "--gold-dir", str(gold),
+                "--validator-prompt", str(_prompt_file(tmp_path)),
+                "--spec-file", str(_spec_file(tmp_path)),
+                "--template-file", str(template),
+                "--lock", str(lock),
+            ]
+        )
+
+        assert rc == 0
+        inputs = json.loads(lock.read_text(encoding="utf-8"))["validators"]["sad-validator"]["inputs"]
+        expected_gold = {p.relative_to(tmp_path).as_posix() for p in gold.rglob("*.yaml")}
+        assert "spec.md" in inputs
+        assert expected_gold <= set(inputs)
+        assert {"gold/upstream/01-prd.md", "gold/upstream/02-acf.md"} <= set(inputs)
+        assert any(k.startswith("gold/inputs/") for k in inputs)
+        # FR-025 + step B: the SAD judge never reads the template, so it is
+        # not a calibration input.
+        assert "sad-template.md" not in inputs
+
+    def test_calibrate_input_outside_lock_dir_exits_2_before_any_adapter(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        import src.cli as cli_mod
+
+        kit = tmp_path / "kit"
+        gold = kit / "gold"
+        build_gold_set(gold)
+        build_upstream(gold / "upstream")
+        built = []
+        monkeypatch.setattr(cli_mod, "_build_adapters", lambda config: built.append(1) or {})
+
+        rc = main(
+            [
+                "--config", "nope.yaml", "calibrate",
+                "--gold-dir", str(gold),
+                "--validator-prompt", str(_prompt_file(tmp_path)),
+                "--spec-file", str(_spec_file(tmp_path)),  # outside kit/
+                "--lock", str(kit / "calibration.lock"),
+            ]
+        )
+
+        assert rc == 2
+        assert json.loads(capsys.readouterr().err)["error"] == "input_outside_kit"
+        assert built == []
+        assert not (kit / "calibration.lock").exists()
+
+    def _write_lock_file(self, tmp_path, sha, model="m1"):
+        from datetime import datetime, timedelta, timezone
+
+        lock = tmp_path / "calibration.lock"
+        (tmp_path / "spec.md").write_text("spec\n", encoding="utf-8")
+        now = datetime.now(timezone.utc)
         lock.write_bytes(
             json.dumps(
                 {
-                    "lock_version": "1.0",
+                    "lock_version": "1.1",
                     "validators": {
                         "sad-validator": {
                             "prompt_sha256": sha,
                             "model": model,
                             "gate_agreement": 1.0,
                             "false_pass_count": 0,
-                            "calibrated_at": "2026-08-14T00:00:00Z",
+                            "calibrated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "expires_at": (now + timedelta(days=7)).strftime(
+                                "%Y-%m-%dT%H:%M:%SZ"
+                            ),
+                            "inputs": hash_inputs(tmp_path, [tmp_path / "spec.md"]),
                             "report_ref": "r.json",
                         }
                     },
@@ -1780,7 +1868,7 @@ class TestRunsOutCli:
             cli_mod, "_build_adapters", lambda config: {"scripted": judge}
         )
 
-        def _boom(runs, role):
+        def _boom(runs, role, **_kwargs):
             raise CalibrationError("bad_gold_set", "scoring refused")
 
         # cmd_calibrate imports score from src.calibration at call time.
