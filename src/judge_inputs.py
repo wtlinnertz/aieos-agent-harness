@@ -23,11 +23,19 @@ _JUDGE_EVENTS = frozenset({LifecycleEvent.PRE_VALIDATION, LifecycleEvent.POST_VA
 _WITHHOLD_TEMPLATE_FROM_JUDGE = frozenset({"SAD"})
 
 
+def judge_receives_template(artifact_type: str) -> bool:
+    """Whether a judge call for ``artifact_type`` carries the template.
+
+    The calibration lock uses this to fingerprint the template only when the
+    judge actually reads it (FR-025).
+    """
+    return artifact_type.upper() not in _WITHHOLD_TEMPLATE_FROM_JUDGE
+
+
 def template_for(request: AgentRequest) -> str:
     """The template text this request should carry; empty when withheld."""
-    if (
-        request.event in _JUDGE_EVENTS
-        and request.artifact_type.upper() in _WITHHOLD_TEMPLATE_FROM_JUDGE
+    if request.event in _JUDGE_EVENTS and not judge_receives_template(
+        request.artifact_type
     ):
         return ""
     return request.template_content

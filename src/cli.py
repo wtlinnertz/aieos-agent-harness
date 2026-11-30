@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 from src.config import HarnessConfig, load_config
+from src.judge_inputs import judge_receives_template
 from src.models import (
     AgentRequest,
     AgentResponse,
@@ -722,6 +723,7 @@ def cmd_calibrate(args: argparse.Namespace, config: HarnessConfig) -> int:
     from src.calibration import (
         CalibrationError,
         check_lock,
+        hash_inputs,
         load_gold_set,
         run_calibration,
         score,
@@ -888,6 +890,25 @@ def cmd_calibrate(args: argparse.Namespace, config: HarnessConfig) -> int:
         print(json.dumps({"error": exc.code, "message": exc.message}), file=sys.stderr)
         return 2
 
+    # FR-025: fingerprint every file this verdict depends on, relative to the
+    # lock's directory (the kit root), so the lock goes stale when any of
+    # them changes. The template counts only when the judge receives it.
+    # Hashed BEFORE the adapters are built: an input the checkers could not
+    # re-hash refuses the run at zero provider cost.
+    input_files = [spec_path]
+    if template_path is not None and judge_receives_template(cases[0].artifact_type):
+        input_files.append(template_path)
+    input_files += sorted(Path(args.gold_dir).resolve().rglob("*.yaml"))
+    input_files += [case.input_path for case in cases]
+    upstream_dirs = [upstream_dir] + [c.upstream_dir for c in cases if c.upstream_dir]
+    for directory in upstream_dirs:
+        input_files += sorted(directory.glob("*.md"))
+    try:
+        inputs = hash_inputs(lock_path.parent, input_files)
+    except CalibrationError as exc:
+        print(json.dumps({"error": exc.code, "message": exc.message}), file=sys.stderr)
+        return 2
+
     adapters = _build_adapters(config)
     if not adapters:
         print(
@@ -922,7 +943,7 @@ def cmd_calibrate(args: argparse.Namespace, config: HarnessConfig) -> int:
         runs_out = write_runs(runs, Path(args.runs_out).resolve())
 
     try:
-        report = score(runs, args.role)
+        report = score(runs, args.role, inputs=inputs)
     except CalibrationError as exc:
         print(json.dumps({"error": exc.code, "message": exc.message}), file=sys.stderr)
         return 2
